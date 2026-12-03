@@ -78,13 +78,16 @@ export function useYouTubePlayer({
       const player = new YT.Player(containerId, {
         width: '200',
         height: '200',
+        host: 'https://www.youtube-nocookie.com',
         playerVars: {
           autoplay: 1,
           controls: 0,
           disablekb: 1,
+          enablejsapi: 1,
           fs: 0,
           iv_load_policy: 3,
           modestbranding: 1,
+          origin: window.location.origin,
           playsinline: 1,
           rel: 0
         },
@@ -261,5 +264,15 @@ export function useYouTubePlayer({
     return 0;
   }, []);
 
-  return { loadAndPlay, play, pause, seekTo, getCurrentTime };
+  const setPlaybackRate = useCallback((rate) => {
+    if (readyRef.current && playerRef.current?.setPlaybackRate) {
+      try {
+        playerRef.current.setPlaybackRate(rate);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  return { loadAndPlay, play, pause, seekTo, getCurrentTime, setPlaybackRate };
 }

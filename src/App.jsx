@@ -113,6 +113,7 @@ export default function App() {
   const collabIdRef = useRef(null);
   const collabWsRef = useRef(null);
   const serverOffsetRef = useRef(0);
+  const oneWayLatencyRef = useRef(0);
   const bestRttRef = useRef(Infinity);
   const collabSyncRef = useRef(null);
   const currentTrackIdRef = useRef(null);
@@ -761,12 +762,24 @@ export default function App() {
         collabSyncRef.current = { position, isPlaying: playing, updatedAt, isHost };
         if (isHost) return;
         const estServerNow = Date.now() + serverOffsetRef.current;
-        const elapsed = playing ? Math.max(0, (estServerNow - updatedAt) / 1000) : 0;
+        const elapsed = playing
+          ? Math.max(0, (estServerNow - updatedAt) / 1000) + oneWayLatencyRef.current
+          : 0;
         const targetPos = Math.max(0, position + elapsed);
         const localPos = ytPlayer.getCurrentTime();
-        if (Math.abs(localPos - targetPos) > 0.15) {
+        const drift = targetPos - localPos;
+        const absDrift = Math.abs(drift);
+
+        if (absDrift > 0.65) {
+          ytPlayer.setPlaybackRate?.(1);
           ytPlayer.seekTo(targetPos);
+        } else if (absDrift > 0.12 && playing) {
+          // Smoothly catch up or slow down without jarring seek stutters
+          ytPlayer.setPlaybackRate?.(drift > 0 ? 1.05 : 0.95);
+        } else {
+          ytPlayer.setPlaybackRate?.(1);
         }
+
         if (playing) ytPlayer.play();
         else ytPlayer.pause();
       };
@@ -776,9 +789,14 @@ export default function App() {
           const msg = JSON.parse(evt.data);
           if (msg.type === 'pong') {
             const rtt = Date.now() - msg.t0;
+            const sampleOffset = msg.serverTime + rtt / 2 - Date.now();
             if (rtt <= bestRttRef.current) {
               bestRttRef.current = rtt;
-              serverOffsetRef.current = msg.serverTime + rtt / 2 - Date.now();
+              serverOffsetRef.current = sampleOffset;
+              oneWayLatencyRef.current = rtt / 2000;
+            } else {
+              // EMA smoothing to avoid Wi-Fi jitter spikes
+              serverOffsetRef.current = serverOffsetRef.current * 0.8 + sampleOffset * 0.2;
             }
             return;
           }
