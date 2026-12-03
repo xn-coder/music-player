@@ -93,7 +93,7 @@ export default function App() {
   const [repeat, setRepeat] = useState(initialPrefs.repeat || 'off'); // 'off' | 'all' | 'one'
 
   // Right Panel & Modals
-  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightTab, setRightTab] = useState('queue'); // 'queue' | 'foryou' | 'lyrics'
   const [sideRecs, setSideRecs] = useState([]);
   const [sideRecsLoading, setSideRecsLoading] = useState(false);
