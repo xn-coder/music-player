@@ -140,18 +140,22 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/home', async (_req, res) => {
   try {
     const yt = await getYT();
-    const home = await yt.music.getHomeFeed();
     const sections = [];
 
-    for (const sec of home.sections || []) {
-      const title = extractText(sec.header?.title) || 'Recommended';
-      const rawItems = sec.contents || [];
-      const items = rawItems
-        .map(normalizeTrack)
-        .filter((t) => t && t.videoId && /^[\w-]{11}$/.test(t.videoId));
-      if (items.length > 0) {
-        sections.push({ title, items });
+    try {
+      const home = await yt.music.getHomeFeed();
+      for (const sec of home.sections || []) {
+        const title = extractText(sec.header?.title) || 'Recommended';
+        const rawItems = sec.contents || [];
+        const items = rawItems
+          .map(normalizeTrack)
+          .filter((t) => t && t.videoId && /^[\w-]{11}$/.test(t.videoId));
+        if (items.length > 0) {
+          sections.push({ title, items });
+        }
       }
+    } catch {
+      // Fallback below if getHomeFeed fails on serverless/datacenter IPs
     }
 
     // Ensure Home always has directly playable song sections
@@ -161,12 +165,16 @@ app.get('/api/home', async (_req, res) => {
         { title: 'Chill & Lofi Picks', q: 'chill lofi beats' }
       ];
       for (const entry of queries) {
-        const search = await yt.music.search(entry.q, { type: 'song' });
-        const items = (search.songs?.contents || [])
-          .map(normalizeTrack)
-          .filter((t) => t && t.videoId && /^[\w-]{11}$/.test(t.videoId));
-        if (items.length > 0) {
-          sections.push({ title: entry.title, items });
+        try {
+          const search = await yt.music.search(entry.q, { type: 'song' });
+          const items = (search.songs?.contents || [])
+            .map(normalizeTrack)
+            .filter((t) => t && t.videoId && /^[\w-]{11}$/.test(t.videoId));
+          if (items.length > 0) {
+            sections.push({ title: entry.title, items });
+          }
+        } catch {
+          // continue
         }
       }
     }
@@ -816,10 +824,14 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xncoder Music Player server listening:`);
-  console.log(`  Local:   http://localhost:${PORT}`);
-  for (const ip of getLanIps()) {
-    console.log(`  Network: http://${ip}:${PORT}`);
-  }
-});
+if (!process.env.VERCEL) {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Xncoder Music Player server listening:`);
+    console.log(`  Local:   http://localhost:${PORT}`);
+    for (const ip of getLanIps()) {
+      console.log(`  Network: http://${ip}:${PORT}`);
+    }
+  });
+}
+
+export default app;
