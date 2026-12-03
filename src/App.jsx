@@ -33,7 +33,10 @@ import { CollectionView } from './components/CollectionView';
 import { NowPlayingModal } from './components/NowPlayingModal';
 import { PlaylistModal } from './components/PlaylistModal';
 import { CollabModal } from './components/CollabModal';
+import { AudioVisualizer } from './components/AudioVisualizer';
+import { LyricsView } from './components/LyricsView';
 import { useYouTubePlayer } from './hooks/useYouTubePlayer';
+import { useCollabPeer } from './hooks/useCollabPeer';
 import xncoderHeader from './img/xncoder-header.webp';
 import xncoderIcon from './img/xncoder-favicon.png';
 
@@ -107,30 +110,28 @@ export default function App() {
     }
     return id;
   });
-  const [collabRoom, setCollabRoom] = useState(null);
   const [collabModalOpen, setCollabModalOpen] = useState(false);
   const [userName, setUserName] = useState(() => localStorage.getItem('wavetube_username') || 'Listener');
-  const collabIdRef = useRef(null);
-  const collabWsRef = useRef(null);
   const serverOffsetRef = useRef(0);
   const oneWayLatencyRef = useRef(0);
-  const bestRttRef = useRef(Infinity);
   const collabSyncRef = useRef(null);
   const currentTrackIdRef = useRef(null);
+  const isPlayingRef = useRef(false);
+  const lastCollabSeekRef = useRef(0);
+  const playbackRateRef = useRef(1);
+  const needsInitialSyncRef = useRef(false);
+  const homeRecsLoadedRef = useRef(false);
   const applyingRemoteRef = useRef(false);
+  const ytPlayerRef = useRef(null);
+  const collabRoomRef = useRef(null);
 
   useEffect(() => {
     currentTrackIdRef.current = currentTrack?.videoId || null;
   }, [currentTrack?.videoId]);
 
-  const canControlCollab = useMemo(() => {
-    if (!collabRoom) return true;
-    return (
-      collabRoom.hostId === clientId ||
-      (Array.isArray(collabRoom.allowedControllers) &&
-        collabRoom.allowedControllers.includes(clientId))
-    );
-  }, [collabRoom, clientId]);
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
   // Toast notifications
   const [toast, setToast] = useState(null);
@@ -171,11 +172,15 @@ export default function App() {
     fetchHome();
   }, [fetchHome]);
 
-  // Fetch personalized YouTube-like recommendations from current + recent + liked seeds
+  // Fetch personalized YouTube-like recommendations on load/refresh and as user listens
   const fetchRecommendations = useCallback(async () => {
     const seeds = [];
     const seen = new Set();
-    for (const t of [currentTrack, ...recentTracks, ...likedTracks]) {
+    const fallbackSeeds = homeSections.flatMap((s) => s.items || []).slice(0, 6);
+    const pool = [...(currentTrack ? [currentTrack] : []), ...recentTracks, ...likedTracks];
+    const source = pool.length > 0 ? pool : fallbackSeeds;
+
+    for (const t of source) {
       if (t?.videoId && !seen.has(t.videoId)) {
         seen.add(t.videoId);
         seeds.push({ videoId: t.videoId, title: t.title, artist: t.artist });
@@ -192,7 +197,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           seeds,
-          exclude: recentTracks.slice(0, 10).map((t) => t.videoId)
+          exclude: recentTracks.slice(0, 8).map((t) => t.videoId)
         })
       });
       if (res.ok) {
@@ -202,11 +207,14 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [currentTrack, recentTracks, likedTracks]);
+  }, [currentTrack, recentTracks, likedTracks, homeSections]);
 
   useEffect(() => {
-    fetchRecommendations();
-  }, [currentTrack?.videoId, recentTracks.length, likedTracks.length]);
+    if (homeSections.length > 0 && !homeRecsLoadedRef.current) {
+      homeRecsLoadedRef.current = true;
+      fetchRecommendations();
+    }
+  }, [homeSections.length, fetchRecommendations]);
 
   // Fetch side-panel "For You" recommendations based on current + previously played songs
   useEffect(() => {
@@ -252,26 +260,147 @@ export default function App() {
     localStorage.setItem('wavetube_username', userName);
   }, [userName]);
 
-  const sendCollabAction = useCallback(
-    async (payload) => {
-      const roomId = collabIdRef.current;
-      if (!roomId || applyingRemoteRef.current) return;
-      const actionBody = { ...payload, clientId, addedBy: userName };
-      if (collabWsRef.current?.readyState === WebSocket.OPEN) {
-        collabWsRef.current.send(JSON.stringify({ type: 'action', payload: actionBody }));
-        return;
+  const applySmartDrift = useCallback((position, playing, updatedAt, offsetMs, latencySec, isHost) => {
+    collabSyncRef.current = { position, isPlaying: playing, updatedAt, isHost };
+    if (isHost) return;
+    const player = ytPlayerRef.current;
+    if (!player) return;
+
+    const now = Date.now();
+    const estHostNow = now + offsetMs;
+    const elapsed = playing ? Math.max(0, (estHostNow - updatedAt) / 1000) + latencySec : 0;
+    const targetPos = Math.max(0, position + elapsed);
+    const localPos = player.getCurrentTime();
+    const drift = targetPos - localPos;
+    const absDrift = Math.abs(drift);
+
+    // Only change play/pause state when it actually differs (never spam playVideo)
+    if (playing && !isPlayingRef.current) {
+      player.play();
+    } else if (!playing && isPlayingRef.current) {
+      player.pause();
+    }
+
+    // Cooldown prevents seek-buffering from triggering another seek loop
+    if (absDrift > 1.5 && now - lastCollabSeekRef.current > 4000) {
+      lastCollabSeekRef.current = now;
+      if (playbackRateRef.current !== 1) {
+        playbackRateRef.current = 1;
+        player.setPlaybackRate?.(1);
       }
-      try {
-        await fetch(`/api/collab/${encodeURIComponent(roomId)}/action`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(actionBody)
-        });
-      } catch {
-        // ignore
+      player.seekTo(targetPos);
+    } else if (absDrift > 0.45 && absDrift <= 1.5 && playing) {
+      const nextRate = drift > 0 ? 1.05 : 0.95;
+      if (playbackRateRef.current !== nextRate) {
+        playbackRateRef.current = nextRate;
+        player.setPlaybackRate?.(nextRate);
       }
+    } else if (playbackRateRef.current !== 1) {
+      playbackRateRef.current = 1;
+      player.setPlaybackRate?.(1);
+    }
+  }, []);
+
+  const handleRemoteState = useCallback(
+    (room, offsetMs, latencySec) => {
+      serverOffsetRef.current = offsetMs;
+      oneWayLatencyRef.current = latencySec;
+      const isHost = room.hostId === clientId;
+
+      applyingRemoteRef.current = true;
+      if (Array.isArray(room.queue)) {
+        setQueue(room.queue);
+      }
+
+      if (room.currentTrack?.videoId) {
+        const player = ytPlayerRef.current;
+        const estHostNow = Date.now() + offsetMs;
+        const elapsed = room.isPlaying ? Math.max(0, (estHostNow - room.updatedAt) / 1000) + latencySec : 0;
+        const targetPos = Math.max(0, room.position + elapsed);
+        collabSyncRef.current = {
+          position: room.position,
+          isPlaying: room.isPlaying,
+          updatedAt: room.updatedAt,
+          isHost
+        };
+
+        const isNewTrack = currentTrackIdRef.current !== room.currentTrack.videoId;
+        if (isNewTrack) {
+          currentTrackIdRef.current = room.currentTrack.videoId;
+          lastCollabSeekRef.current = Date.now();
+          needsInitialSyncRef.current = !isHost;
+          playbackRateRef.current = 1;
+          setCurrentTrack(room.currentTrack);
+          player?.loadAndPlay(room.currentTrack.videoId);
+          if (targetPos > 0.5) {
+            setTimeout(() => player?.seekTo(targetPos), 350);
+          }
+        } else {
+          setCurrentTrack(room.currentTrack);
+          if (!isHost && needsInitialSyncRef.current) {
+            needsInitialSyncRef.current = false;
+            applySmartDrift(room.position, room.isPlaying, room.updatedAt, offsetMs, latencySec, false);
+          } else if (!isHost) {
+            // Only sync explicit play/pause state changes
+            if (room.isPlaying && !isPlayingRef.current) player?.play();
+            else if (!room.isPlaying && isPlayingRef.current) player?.pause();
+          }
+        }
+
+        if (room.isPlaying && !isPlayingRef.current) player?.play();
+        else if (!room.isPlaying && isPlayingRef.current) player?.pause();
+      }
+
+      setTimeout(() => {
+        applyingRemoteRef.current = false;
+      }, 80);
     },
-    [clientId, userName]
+    [applySmartDrift, clientId]
+  );
+
+  const handleRemoteSync = useCallback(
+    (syncMsg, offsetMs, latencySec) => {
+      serverOffsetRef.current = offsetMs;
+      oneWayLatencyRef.current = latencySec;
+      applySmartDrift(syncMsg.position, syncMsg.isPlaying, syncMsg.updatedAt, offsetMs, latencySec, false);
+    },
+    [applySmartDrift]
+  );
+
+  const {
+    collabRoom,
+    createRoom: createCollabPeerRoom,
+    joinRoom: joinCollabPeerRoom,
+    leaveRoom: leaveCollabRoom,
+    sendAction: sendPeerAction,
+    sendHeartbeat
+  } = useCollabPeer({
+    clientId,
+    userName,
+    onRemoteState: handleRemoteState,
+    onRemoteSync: handleRemoteSync,
+    onToast: showToast
+  });
+
+  useEffect(() => {
+    collabRoomRef.current = collabRoom;
+  }, [collabRoom]);
+
+  const canControlCollab = useMemo(() => {
+    if (!collabRoom) return true;
+    return (
+      collabRoom.hostId === clientId ||
+      (Array.isArray(collabRoom.allowedControllers) &&
+        collabRoom.allowedControllers.includes(clientId))
+    );
+  }, [collabRoom, clientId]);
+
+  const sendCollabAction = useCallback(
+    (payload) => {
+      if (!collabRoomRef.current || applyingRemoteRef.current) return;
+      sendPeerAction(payload);
+    },
+    [sendPeerAction]
   );
 
   // Search Suggestions
@@ -362,14 +491,23 @@ export default function App() {
     onPlay: () => {
       setIsPlaying(true);
       setIsBuffering(false);
-      // Snap to Collab clock immediately after buffering finishes
+      // One-time snap to Collab clock after initial buffering finishes
       const sync = collabSyncRef.current;
-      if (sync && collabIdRef.current && sync.isPlaying && !sync.isHost) {
-        const estNow = Date.now() + serverOffsetRef.current;
-        const target = Math.max(0, sync.position + (estNow - sync.updatedAt) / 1000);
-        const local = ytPlayer.getCurrentTime?.() || 0;
-        if (Math.abs(local - target) > 0.15) {
-          ytPlayer.seekTo?.(target);
+      const now = Date.now();
+      if (
+        sync &&
+        collabRoomRef.current &&
+        sync.isPlaying &&
+        !sync.isHost &&
+        needsInitialSyncRef.current
+      ) {
+        needsInitialSyncRef.current = false;
+        const estNow = now + serverOffsetRef.current;
+        const target = Math.max(0, sync.position + (estNow - sync.updatedAt) / 1000 + oneWayLatencyRef.current);
+        const local = ytPlayerRef.current?.getCurrentTime?.() || 0;
+        if (Math.abs(local - target) > 0.5) {
+          lastCollabSeekRef.current = now;
+          ytPlayerRef.current?.seekTo?.(target);
         }
       }
     },
@@ -400,6 +538,7 @@ export default function App() {
       playNextRef.current?.();
     }
   });
+  ytPlayerRef.current = ytPlayer;
 
   // Play a track
   const playTrack = useCallback(
@@ -438,19 +577,15 @@ export default function App() {
         return [track, ...filtered].slice(0, 30);
       });
 
-      // Update queue
-      let nextQueue = queue;
+      // Update queue: if no explicit playlist context, start fresh with this track + relatable radio
+      let nextQueue = [track];
       if (Array.isArray(contextList) && contextList.length > 0) {
         const playable = contextList.filter((t) => t.videoId);
         nextQueue = playable;
         setQueue(playable);
       } else {
-        setQueue((prev) => {
-          if (prev.some((t) => t.videoId === track.videoId)) return prev;
-          nextQueue = [track, ...prev];
-          return nextQueue;
-        });
-        // Auto-populate Up Next radio in background
+        setQueue([track]);
+        // Auto-populate relatable Up Next radio in background
         const upNextQuery = encodeURIComponent(`${track.title || ''} ${track.artist || ''}`.trim());
         fetch(`/api/upnext/${encodeURIComponent(track.videoId)}?q=${upNextQuery}`)
           .then((r) => r.json())
@@ -732,183 +867,22 @@ export default function App() {
     [playTrack, showToast]
   );
 
-  // Collab Room WebSocket connection with clock-offset calibration for sub-frame sync
-  const connectToCollab = useCallback(
-    (roomId) => {
-      collabIdRef.current = roomId;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws?room=${encodeURIComponent(
-        roomId
-      )}&clientId=${encodeURIComponent(clientId)}&name=${encodeURIComponent(userName)}`;
-      const ws = new WebSocket(wsUrl);
-      collabWsRef.current = ws;
-
-      let pingTimer = null;
-      const sendPing = () => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping', t0: Date.now() }));
-        }
-      };
-
-      ws.onopen = () => {
-        bestRttRef.current = Infinity;
-        sendPing();
-        setTimeout(sendPing, 150);
-        setTimeout(sendPing, 350);
-        pingTimer = setInterval(sendPing, 4000);
-      };
-
-      const applyDriftLock = (position, playing, updatedAt, isHost) => {
-        collabSyncRef.current = { position, isPlaying: playing, updatedAt, isHost };
-        if (isHost) return;
-        const estServerNow = Date.now() + serverOffsetRef.current;
-        const elapsed = playing
-          ? Math.max(0, (estServerNow - updatedAt) / 1000) + oneWayLatencyRef.current
-          : 0;
-        const targetPos = Math.max(0, position + elapsed);
-        const localPos = ytPlayer.getCurrentTime();
-        const drift = targetPos - localPos;
-        const absDrift = Math.abs(drift);
-
-        if (absDrift > 0.65) {
-          ytPlayer.setPlaybackRate?.(1);
-          ytPlayer.seekTo(targetPos);
-        } else if (absDrift > 0.12 && playing) {
-          // Smoothly catch up or slow down without jarring seek stutters
-          ytPlayer.setPlaybackRate?.(drift > 0 ? 1.05 : 0.95);
-        } else {
-          ytPlayer.setPlaybackRate?.(1);
-        }
-
-        if (playing) ytPlayer.play();
-        else ytPlayer.pause();
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const msg = JSON.parse(evt.data);
-          if (msg.type === 'pong') {
-            const rtt = Date.now() - msg.t0;
-            const sampleOffset = msg.serverTime + rtt / 2 - Date.now();
-            if (rtt <= bestRttRef.current) {
-              bestRttRef.current = rtt;
-              serverOffsetRef.current = sampleOffset;
-              oneWayLatencyRef.current = rtt / 2000;
-            } else {
-              // EMA smoothing to avoid Wi-Fi jitter spikes
-              serverOffsetRef.current = serverOffsetRef.current * 0.8 + sampleOffset * 0.2;
-            }
-            return;
-          }
-          if (msg.type === 'sync') {
-            applyDriftLock(msg.position, msg.isPlaying, msg.updatedAt, false);
-            return;
-          }
-          if (msg.type !== 'state' || !msg.room) return;
-          const room = msg.room;
-          setCollabRoom(room);
-          const isHost = room.hostId === clientId;
-
-          applyingRemoteRef.current = true;
-          if (Array.isArray(room.queue)) {
-            setQueue(room.queue);
-          }
-
-          if (room.currentTrack?.videoId) {
-            collabSyncRef.current = {
-              position: room.position,
-              isPlaying: room.isPlaying,
-              updatedAt: room.updatedAt,
-              isHost
-            };
-            const estServerNow = Date.now() + serverOffsetRef.current;
-            const elapsed = room.isPlaying ? Math.max(0, (estServerNow - room.updatedAt) / 1000) : 0;
-            const targetPos = Math.max(0, room.position + elapsed);
-
-            const isNewTrack = currentTrackIdRef.current !== room.currentTrack.videoId;
-            if (isNewTrack) {
-              currentTrackIdRef.current = room.currentTrack.videoId;
-              setCurrentTrack(room.currentTrack);
-              ytPlayer.loadAndPlay(room.currentTrack.videoId);
-              if (targetPos > 0.25) {
-                setTimeout(() => ytPlayer.seekTo(targetPos), 200);
-              }
-            } else {
-              setCurrentTrack(room.currentTrack);
-              const localPos = ytPlayer.getCurrentTime();
-              if (Math.abs(localPos - targetPos) > 0.15) {
-                ytPlayer.seekTo(targetPos);
-              }
-            }
-
-            if (room.isPlaying) {
-              ytPlayer.play();
-            } else {
-              ytPlayer.pause();
-            }
-          }
-          setTimeout(() => {
-            applyingRemoteRef.current = false;
-          }, 80);
-        } catch {
-          // ignore
-        }
-      };
-
-      ws.onclose = () => {
-        if (pingTimer) clearInterval(pingTimer);
-      };
-
-      return ws;
-    },
-    [clientId, userName, ytPlayer]
-  );
-
   const createCollabRoom = useCallback(async () => {
-    const res = await fetch('/api/collab/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        clientId,
-        hostName: userName,
-        currentTrack,
-        isPlaying,
-        position: currentTime,
-        queue
-      })
+    await createCollabPeerRoom({
+      currentTrack,
+      isPlaying,
+      position: currentTime,
+      queue
     });
-    const data = await res.json();
-    if (data.room) {
-      collabWsRef.current?.close();
-      collabWsRef.current = connectToCollab(data.room.id);
-      setCollabRoom(data.room);
-      showToast(`Started Collab Room ${data.room.id}`);
-    }
-  }, [clientId, connectToCollab, currentTime, currentTrack, isPlaying, queue, showToast, userName]);
+  }, [createCollabPeerRoom, currentTime, currentTrack, isPlaying, queue]);
 
   const joinCollabRoom = useCallback(
     async (roomId) => {
-      const res = await fetch(`/api/collab/${encodeURIComponent(roomId)}`);
-      if (!res.ok) {
-        showToast('Collab room not found');
-        return;
-      }
-      const data = await res.json();
-      collabWsRef.current?.close();
-      collabWsRef.current = connectToCollab(data.room.id);
-      setCollabRoom(data.room);
-      showToast(`Joined Collab Room ${data.room.id}`);
+      needsInitialSyncRef.current = true;
+      await joinCollabPeerRoom(roomId);
     },
-    [connectToCollab, showToast]
+    [joinCollabPeerRoom]
   );
-
-  const leaveCollabRoom = useCallback(() => {
-    collabWsRef.current?.close();
-    collabWsRef.current = null;
-    collabIdRef.current = null;
-    setCollabRoom(null);
-    showToast('Left Collab Room');
-  }, [showToast]);
 
   const toggleCollabControl = useCallback(
     (targetClientId, allow) => {
@@ -920,34 +894,13 @@ export default function App() {
     [sendCollabAction]
   );
 
-  // Host heartbeat every 1s to keep all listener devices locked in sync
-  useEffect(() => {
-    if (!collabRoom || collabRoom.hostId !== clientId) return;
-    const timer = setInterval(() => {
-      const ws = collabWsRef.current;
-      if (ws?.readyState === WebSocket.OPEN && currentTrack) {
-        ws.send(
-          JSON.stringify({
-            type: 'heartbeat',
-            position: ytPlayer.getCurrentTime(),
-            isPlaying
-          })
-        );
-      }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [collabRoom, clientId, currentTrack, isPlaying, ytPlayer]);
-
   // Auto-join ?room=CODE from URL if present
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const roomParam = params.get('room');
     if (roomParam) {
-      joinCollabRoom(roomParam.toUpperCase());
+      joinCollabRoom(roomParam.toUpperCase()).catch(() => {});
     }
-    return () => {
-      collabWsRef.current?.close();
-    };
   }, []);
 
   const createPlaylist = useCallback(
@@ -1141,8 +1094,8 @@ export default function App() {
               <Search size={18} className="search-box__icon" />
               <input
                 ref={searchInputRef}
-                type="search"
-                placeholder="Search songs, artists, albums... (press /)"
+                type="text"
+                placeholder="Search songs, artists, albums..."
                 value={searchQuery}
                 onFocus={() => setShowSuggestions(true)}
                 onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
@@ -1151,17 +1104,19 @@ export default function App() {
                   setShowSuggestions(true);
                 }}
               />
+              {!searchQuery && <kbd className="search-kbd hide-xs">/</kbd>}
               {searchQuery && (
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="icon-btn search-clear-btn"
                   onClick={() => {
                     setSearchQuery('');
                     setSuggestions([]);
+                    searchInputRef.current?.focus();
                   }}
                   aria-label="Clear search"
                 >
-                  <X size={16} />
+                  <X size={15} />
                 </button>
               )}
             </form>
@@ -1243,36 +1198,6 @@ export default function App() {
                   </button>
                 ))}
               </div>
-
-              {recentTracks.length > 0 && (
-                <section className="feed-section">
-                  <div className="section-header">
-                    <h2>Recently Played</h2>
-                  </div>
-                  <div className="card-grid">
-                    {recentTracks.slice(0, 8).map((track, idx) => (
-                      <div
-                        key={`${track.videoId}-${idx}`}
-                        className={`media-card ${currentTrack?.videoId === track.videoId ? 'is-active' : ''}`}
-                        onClick={() => playTrack(track, recentTracks)}
-                      >
-                        <div className="media-card__art-wrap">
-                          <img src={track.thumbnail} alt={track.title} loading="lazy" />
-                          <span className="media-card__play">
-                            {currentTrack?.videoId === track.videoId && isPlaying ? (
-                              <Pause size={20} fill="currentColor" />
-                            ) : (
-                              <Play size={20} fill="currentColor" />
-                            )}
-                          </span>
-                        </div>
-                        <div className="media-card__title">{track.title}</div>
-                        <div className="media-card__sub">{track.artist}</div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
 
               {recommendedSections.map((section, sIdx) => (
                 <section key={`rec-${sIdx}`} className="feed-section">
@@ -1420,7 +1345,7 @@ export default function App() {
                       isActive={currentTrack?.videoId === track.videoId}
                       isPlaying={isPlaying}
                       isLiked={likedIds.has(track.videoId)}
-                      onPlay={(t) => playTrack(t, searchResults)}
+                      onPlay={(t) => playTrack(t)}
                       onToggleLike={toggleLike}
                       onPlayNext={playNextInQueue}
                       onAddToQueue={addToQueue}
@@ -1731,19 +1656,14 @@ export default function App() {
                   ))}
                 </>
               )
-            ) : lyricsLoading ? (
-              <div className="center-loader">
-                <Loader2 size={24} className="spin" />
-              </div>
-            ) : lyrics?.lyrics ? (
-              <div className="np-lyrics">
-                <pre className="lyrics-text">{lyrics.lyrics}</pre>
-                {lyrics.footer && <p className="lyrics-footer">{lyrics.footer}</p>}
-              </div>
             ) : (
-              <p className="muted-text center-text" style={{ marginTop: 40 }}>
-                {currentTrack ? 'Lyrics unavailable for this track.' : 'Play a track to view lyrics.'}
-              </p>
+              <LyricsView
+                lyrics={lyrics}
+                loading={lyricsLoading}
+                currentTime={currentTime}
+                duration={duration}
+                hasTrack={Boolean(currentTrack)}
+              />
             )}
           </div>
         </aside>
@@ -1753,7 +1673,7 @@ export default function App() {
       <footer
         className={`player-bar ${currentTrack ? 'has-track' : ''}`}
         onClick={(e) => {
-          if (window.innerWidth < 640 && currentTrack && !e.target.closest('button, input')) {
+          if (window.innerWidth < 768 && currentTrack && !e.target.closest('button, input')) {
             setNowPlayingOpen(true);
           }
         }}
@@ -1768,9 +1688,16 @@ export default function App() {
                 src={currentTrack.thumbnailSmall || currentTrack.thumbnail}
                 alt={currentTrack.title}
                 className="player-bar__art"
-                onClick={() => setNowPlayingOpen(true)}
+                onClick={() => {
+                  if (window.innerWidth < 768) setNowPlayingOpen(true);
+                }}
               />
-              <div className="player-bar__meta" onClick={() => setNowPlayingOpen(true)}>
+              <div
+                className="player-bar__meta"
+                onClick={() => {
+                  if (window.innerWidth < 768) setNowPlayingOpen(true);
+                }}
+              >
                 <div className="player-bar__title">{currentTrack.title}</div>
                 <div className="player-bar__artist">{currentTrack.artist}</div>
               </div>
@@ -1863,6 +1790,11 @@ export default function App() {
         </div>
 
         <div className="player-bar__right hide-xs">
+          {currentTrack && (
+            <div className="player-bar__viz hide-tablet">
+              <AudioVisualizer isPlaying={isPlaying} bars={16} height={26} />
+            </div>
+          )}
           <button
             type="button"
             className="icon-btn"
@@ -1888,7 +1820,7 @@ export default function App() {
           {currentTrack && (
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn hide-desktop"
               onClick={() => setNowPlayingOpen(true)}
               title="Full screen player"
               aria-label="Expand player"

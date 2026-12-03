@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../utils/format';
 import { TrackRow } from './TrackRow';
+import { AudioVisualizer } from './AudioVisualizer';
+import { LyricsView } from './LyricsView';
 
 export function NowPlayingModal({
   open,
@@ -142,6 +144,10 @@ export function NowPlayingModal({
               <img src={track.thumbnail} alt={track.title} className="np-modal__art" />
             </div>
 
+            <div className="np-modal__viz">
+              <AudioVisualizer isPlaying={isPlaying} bars={30} height={28} />
+            </div>
+
             <div className="np-modal__info-row">
               <div className="np-modal__meta">
                 <h2 className="np-modal__title">{track.title}</h2>
@@ -217,6 +223,10 @@ export function NowPlayingModal({
                 {repeat === 'one' ? <Repeat1 size={20} /> : <Repeat size={20} />}
               </button>
             </div>
+
+            <p className="muted-text center-text" style={{ margin: 0, fontSize: '0.72rem', opacity: 0.78 }}>
+              Mobile Chrome background play: tap ⋮ → Desktop site
+            </p>
           </div>
         )}
 
@@ -244,19 +254,14 @@ export function NowPlayingModal({
         )}
 
         {tab === 'lyrics' && (
-          <div className="np-modal__scroll np-lyrics">
-            {lyricsLoading ? (
-              <div className="center-loader">
-                <Loader2 size={28} className="spin" />
-              </div>
-            ) : lyrics?.lyrics ? (
-              <>
-                <pre className="lyrics-text">{lyrics.lyrics}</pre>
-                {lyrics.footer && <p className="lyrics-footer">{lyrics.footer}</p>}
-              </>
-            ) : (
-              <p className="muted-text center-text">Lyrics are not available for this track.</p>
-            )}
+          <div className="np-modal__scroll">
+            <LyricsView
+              lyrics={lyrics}
+              loading={lyricsLoading}
+              currentTime={currentTime}
+              duration={duration}
+              hasTrack={Boolean(track)}
+            />
           </div>
         )}
       </div>
