@@ -1882,3 +1882,70 @@ input {
 .right-panel .track-row:not(:hover) .track-row__actions .icon-btn:not(:last-child) {
   display: none;
 }
+
+/* =========================================================
+   Recommendation / Priority Badges & 480x320 Pi Display
+   ========================================================= */
+.track-row__badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  vertical-align: middle;
+  background: rgba(0, 229, 255, 0.16);
+  color: #9bf3ff;
+  border: 1px solid rgba(0, 229, 255, 0.3);
+}
+
+/* Raspberry Pi 3.5-inch display (480x320) & ultra-compact screens */
+@media (max-width: 500px) and (max-height: 360px) {
+  :root {
+    --player-h: 54px;
+    --mobile-nav-h: 44px;
+  }
+  .top-bar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .search-box {
+    min-height: 34px;
+    padding: 4px 10px;
+  }
+  .main-scroll {
+    padding: 8px 10px 12px;
+  }
+  .card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .media-card {
+    padding: 8px;
+  }
+  .player-bar {
+    height: 54px;
+    padding: 0 10px;
+  }
+  .player-bar__art {
+    width: 34px;
+    height: 34px;
+  }
+  .mobile-nav__item {
+    min-height: 40px;
+    font-size: 0.65rem;
+  }
+  .np-modal__art-wrap {
+    min-height: 70px;
+  }
+  .np-modal__art {
+    max-width: 110px;
+  }
+  .np-modal__viz {
+    display: none;
+  }
+  .play-fab--lg {
+    width: 46px;
+    height: 46px;
+  }
+}

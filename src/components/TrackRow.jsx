@@ -1,5 +1,18 @@
 import React from 'react';
-import { ArrowDown, ArrowUp, Heart, ListPlus, ListStart, Play, Pause, Plus, Radio, Trash2 } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Ban,
+  Heart,
+  ListPlus,
+  ListStart,
+  Play,
+  Pause,
+  Plus,
+  Radio,
+  ThumbsDown,
+  Trash2
+} from 'lucide-react';
 import { EqualizerBars } from './EqualizerBars';
 import { formatTime } from '../utils/format';
 
@@ -17,13 +30,24 @@ export function TrackRow({
   onMoveUp,
   onMoveDown,
   onOpenPlaylistModal,
-  onRemove
+  onRemove,
+  onDislike,
+  onExcludeArtist,
+  badge,
+  draggable,
+  onDragStart,
+  onDragOver,
+  onDrop
 }) {
   const durationLabel = track.durationText || (track.duration ? formatTime(track.duration) : '');
 
   return (
     <div
       className={`track-row ${isActive ? 'is-active' : ''}`}
+      draggable={Boolean(draggable)}
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
       onClick={() => onPlay(track)}
       role="button"
       tabIndex={0}
@@ -55,7 +79,10 @@ export function TrackRow({
       </div>
 
       <div className="track-row__meta">
-        <div className="track-row__title">{track.title}</div>
+        <div className="track-row__title">
+          {track.title}
+          {badge && <span className="track-row__badge">{badge}</span>}
+        </div>
         <div className="track-row__artist">
           {track.artist}
           {track.album?.name ? ` • ${track.album.name}` : ''}
@@ -143,6 +170,30 @@ export function TrackRow({
             aria-label="Save to playlist"
           >
             <ListPlus size={16} />
+          </button>
+        )}
+
+        {onDislike && (
+          <button
+            type="button"
+            className="icon-btn hide-xs"
+            onClick={() => onDislike(track)}
+            title="Dislike & skip from recommendations"
+            aria-label="Dislike"
+          >
+            <ThumbsDown size={15} />
+          </button>
+        )}
+
+        {onExcludeArtist && (
+          <button
+            type="button"
+            className="icon-btn hide-xs"
+            onClick={() => onExcludeArtist(track.artist)}
+            title="Don't recommend this artist"
+            aria-label="Exclude artist"
+          >
+            <Ban size={15} />
           </button>
         )}
 

@@ -7,6 +7,11 @@ import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
 import { WebSocketServer } from 'ws';
 import { Innertube, UniversalCache } from 'youtubei.js';
+import { getTrackMetadata } from './services/youtubeSearchService.js';
+import {
+  getHomeRecommendations,
+  getRankedNextRecommendations
+} from './services/musicRecommendationService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -244,40 +249,48 @@ app.get('/api/suggestions', async (req, res) => {
   }
 });
 
-async function fetchRelatedTracks(yt, videoId, fallbackQuery = '') {
-  const isValidId = typeof videoId === 'string' && /^[\w-]{11}$/.test(videoId);
-  if (isValidId) {
-    try {
-      const upNext = await yt.music.getUpNext(videoId);
-      const items = (upNext.contents || [])
-        .map(normalizeTrack)
-        .filter((t) => t && t.videoId && t.videoId !== videoId);
-      if (items.length > 0) return items;
-    } catch {
-      // Fallback below when YTMusic UpNext queue is unavailable for this video ID
-    }
+app.get('/api/metadata/:videoId', async (req, res) => {
+  try {
+    const yt = await getYT();
+    const meta = await getTrackMetadata(yt, req.params.videoId);
+    res.json({ metadata: meta });
+  } catch {
+    res.json({ metadata: null });
   }
-
-  const q = String(fallbackQuery || '').trim();
-  if (q) {
-    try {
-      const search = await yt.music.search(q, { type: 'song' });
-      return (search.songs?.contents || [])
-        .map(normalizeTrack)
-        .filter((t) => t && t.videoId && t.videoId !== videoId);
-    } catch {
-      return [];
-    }
-  }
-
-  return [];
-}
+});
 
 app.get('/api/upnext/:videoId', async (req, res) => {
   try {
     const yt = await getYT();
-    const fallbackQuery = String(req.query.q || '');
-    const items = await fetchRelatedTracks(yt, req.params.videoId, fallbackQuery);
+    const q = String(req.query.q || '');
+    const [title, ...rest] = q.split(' ');
+    const items = await getRankedNextRecommendations(yt, {
+      currentTrack: {
+        videoId: req.params.videoId,
+        title: title || '',
+        artist: rest.join(' ') || ''
+      },
+      limit: 15
+    });
+    res.json({ items });
+  } catch {
+    res.json({ items: [] });
+  }
+});
+
+app.post('/api/recommendations/next', async (req, res) => {
+  try {
+    const currentTrack = req.body?.currentTrack;
+    if (!currentTrack?.videoId) {
+      return res.json({ items: [] });
+    }
+    const yt = await getYT();
+    const items = await getRankedNextRecommendations(yt, {
+      currentTrack,
+      excludeIds: Array.isArray(req.body?.excludeIds) ? req.body.excludeIds : [],
+      historyProfile: req.body?.historyProfile || {},
+      limit: Number(req.body?.limit || 12)
+    });
     res.json({ items });
   } catch {
     res.json({ items: [] });
@@ -288,71 +301,16 @@ app.get('/api/upnext/:videoId', async (req, res) => {
 app.post('/api/recommendations', async (req, res) => {
   try {
     const seeds = Array.isArray(req.body?.seeds) ? req.body.seeds.slice(0, 5) : [];
-    const exclude = new Set(Array.isArray(req.body?.exclude) ? req.body.exclude : []);
+    const exclude = Array.isArray(req.body?.exclude) ? req.body.exclude : [];
     if (seeds.length === 0) {
       return res.json({ sections: [] });
     }
-
     const yt = await getYT();
-    const settled = await Promise.allSettled(
-      seeds.map(async (seed) => {
-        const raw = await fetchRelatedTracks(
-          yt,
-          seed.videoId,
-          `${seed.title || ''} ${seed.artist || ''}`
-        );
-        const items = raw.filter((t) => !exclude.has(t.videoId));
-        return { seed, items };
-      })
-    );
-
-    const sections = [];
-    const seen = new Set(exclude);
-    const perSeedLists = [];
-
-    for (const result of settled) {
-      if (result.status !== 'fulfilled') continue;
-      const { seed, items } = result.value;
-      const uniqueForSeed = [];
-      for (const item of items) {
-        if (!seen.has(item.videoId)) {
-          seen.add(item.videoId);
-          uniqueForSeed.push(item);
-        }
-        if (uniqueForSeed.length >= 14) break;
-      }
-      if (uniqueForSeed.length > 0) {
-        perSeedLists.push(uniqueForSeed);
-        sections.push({
-          title: `Because you listened to ${seed.title}`,
-          items: uniqueForSeed
-        });
-      }
-    }
-
-    // Interleave tracks across all seeds for a diverse, fresh "Recommended Mix for You"
-    const blended = [];
-    let round = 0;
-    while (blended.length < 20 && perSeedLists.length > 0) {
-      let addedInRound = false;
-      for (const list of perSeedLists) {
-        if (round < list.length) {
-          blended.push(list[round]);
-          addedInRound = true;
-          if (blended.length >= 20) break;
-        }
-      }
-      if (!addedInRound) break;
-      round++;
-    }
-
-    if (blended.length > 0) {
-      sections.unshift({
-        title: 'Recommended for You',
-        items: blended
-      });
-    }
-
+    const sections = await getHomeRecommendations(yt, {
+      seeds,
+      excludeIds: exclude,
+      historyProfile: req.body?.historyProfile || {}
+    });
     res.json({ sections });
   } catch (err) {
     console.error('Recommendations error:', err.message);

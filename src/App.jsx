@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Repeat,
   Repeat1,
   Search,
@@ -37,6 +38,9 @@ import { AudioVisualizer } from './components/AudioVisualizer';
 import { LyricsView } from './components/LyricsView';
 import { useYouTubePlayer } from './hooks/useYouTubePlayer';
 import { useCollabPeer } from './hooks/useCollabPeer';
+import { usePlaybackQueue } from './hooks/usePlaybackQueue';
+import { useMusicRecommendations } from './hooks/useMusicRecommendations';
+import { listeningHistoryService } from './services/listeningHistoryService';
 import xncoderHeader from './img/xncoder-header.webp';
 import xncoderIcon from './img/xncoder-favicon.png';
 
@@ -81,8 +85,22 @@ export default function App() {
 
   // Player State
   const initialPrefs = useMemo(() => storage.getPrefs(), []);
-  const [queue, setQueue] = useState([]);
+  const {
+    queue,
+    setFromContext,
+    addToQueue: queueAdd,
+    playNext: queuePlayNext,
+    appendRecommendations,
+    moveItem: queueMoveItem,
+    removeItem: queueRemoveItem,
+    removeByVideoId: queueRemoveById,
+    clearUpcoming,
+    shuffleUpcoming,
+    replaceQueue
+  } = usePlaybackQueue();
   const [currentTrack, setCurrentTrack] = useState(null);
+  const endingGuardRef = useRef(false);
+  const dragIdxRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -95,8 +113,6 @@ export default function App() {
   // Right Panel & Modals
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightTab, setRightTab] = useState('queue'); // 'queue' | 'foryou' | 'lyrics'
-  const [sideRecs, setSideRecs] = useState([]);
-  const [sideRecsLoading, setSideRecsLoading] = useState(false);
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [lyrics, setLyrics] = useState(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
@@ -216,45 +232,18 @@ export default function App() {
     }
   }, [homeSections.length, fetchRecommendations]);
 
-  // Fetch side-panel "For You" recommendations based on current + previously played songs
-  useEffect(() => {
-    const seeds = [];
-    const seen = new Set();
-    for (const t of [currentTrack, ...recentTracks]) {
-      if (t?.videoId && !seen.has(t.videoId)) {
-        seen.add(t.videoId);
-        seeds.push({ videoId: t.videoId, title: t.title, artist: t.artist });
-      }
-      if (seeds.length >= 3) break;
-    }
-    if (seeds.length === 0) {
-      setSideRecs([]);
-      return;
-    }
-    let cancelled = false;
-    setSideRecsLoading(true);
-    fetch('/api/recommendations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        seeds,
-        exclude: currentTrack?.videoId ? [currentTrack.videoId] : []
-      })
-    })
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled) {
-          setSideRecs(data.sections?.[0]?.items || []);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setSideRecsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentTrack?.videoId, recentTracks.length]);
+  // Infinite ranked recommendations for side panel & autoplay queue
+  const {
+    recommendations: sideRecs,
+    loading: sideRecsLoading,
+    refreshRecommendations
+  } = useMusicRecommendations({
+    currentTrack,
+    queue,
+    likedTracks,
+    autoplay,
+    onAppendRecommendations: appendRecommendations
+  });
 
   useEffect(() => {
     localStorage.setItem('wavetube_username', userName);
@@ -309,7 +298,7 @@ export default function App() {
 
       applyingRemoteRef.current = true;
       if (Array.isArray(room.queue)) {
-        setQueue(room.queue);
+        replaceQueue(room.queue);
       }
 
       if (room.currentTrack?.videoId) {
@@ -515,11 +504,23 @@ export default function App() {
     onBuffering: () => setIsBuffering(true),
     onTimeUpdate: (t) => setCurrentTime(t),
     onDuration: (d) => setDuration(d),
-    onEnded: () => playNextRef.current?.(),
+    onEnded: () => {
+      if (endingGuardRef.current) return;
+      endingGuardRef.current = true;
+      setTimeout(() => {
+        endingGuardRef.current = false;
+      }, 1000);
+      if (currentTrack) {
+        listeningHistoryService.recordCompletion(currentTrack, duration);
+      }
+      playNextRef.current?.();
+    },
     onError: () => {
       setIsBuffering(false);
       const badId = currentTrack?.videoId;
       if (badId) {
+        queueRemoveById(badId);
+        listeningHistoryService.excludeTrack(badId);
         const dropBad = (list) => list.filter((t) => t.videoId !== badId);
         setHomeSections((secs) =>
           secs
@@ -531,7 +532,6 @@ export default function App() {
             .map((s) => ({ ...s, items: dropBad(s.items) }))
             .filter((s) => s.items.length > 0)
         );
-        setSideRecs((prev) => dropBad(prev));
         setRecentTracks((prev) => dropBad(prev));
       }
       showToast('Track unavailable, skipping...');
@@ -570,6 +570,7 @@ export default function App() {
       setIsBuffering(true);
       setCurrentTime(0);
       setDuration(track.duration || 0);
+      listeningHistoryService.recordPlayStart(track);
 
       // Update recent tracks
       setRecentTracks((prev) => {
@@ -577,34 +578,13 @@ export default function App() {
         return [track, ...filtered].slice(0, 30);
       });
 
-      // Update queue: if no explicit playlist context, start fresh with this track + relatable radio
-      let nextQueue = [track];
-      if (Array.isArray(contextList) && contextList.length > 0) {
-        const playable = contextList.filter((t) => t.videoId);
-        nextQueue = playable;
-        setQueue(playable);
-      } else {
-        setQueue([track]);
-        // Auto-populate relatable Up Next radio in background
-        const upNextQuery = encodeURIComponent(`${track.title || ''} ${track.artist || ''}`.trim());
-        fetch(`/api/upnext/${encodeURIComponent(track.videoId)}?q=${upNextQuery}`)
-          .then((r) => r.json())
-          .then((data) => {
-            if (Array.isArray(data.items) && data.items.length > 0) {
-              setQueue((prev) => {
-                const existing = new Set(prev.map((p) => p.videoId));
-                const additions = data.items.filter((i) => !existing.has(i.videoId));
-                return [...prev, ...additions].slice(0, 40);
-              });
-            }
-          })
-          .catch(() => {});
-      }
+      // Priority queue: explicit context vs single song + useMusicRecommendations
+      const nextQueue = setFromContext(track, contextList);
 
       ytPlayer.loadAndPlay(track.videoId);
       sendCollabAction({ type: 'track', track, queue: nextQueue });
     },
-    [canControlCollab, currentTrack?.videoId, currentTime, isPlaying, openCollection, queue, sendCollabAction, showToast, ytPlayer]
+    [canControlCollab, currentTrack?.videoId, currentTime, isPlaying, openCollection, sendCollabAction, setFromContext, showToast, ytPlayer]
   );
 
   const togglePlay = useCallback(() => {
@@ -625,6 +605,12 @@ export default function App() {
   const playNext = useCallback(() => {
     if (!currentTrack || queue.length === 0) return;
     if (!canControlCollab) return;
+
+    // Record skip if user manually skipped early (< 30% of song)
+    if (duration > 15 && currentTime < duration * 0.3 && !endingGuardRef.current) {
+      listeningHistoryService.recordSkip(currentTrack, currentTime);
+    }
+
     if (repeat === 'one') {
       ytPlayer.seekTo(0);
       ytPlayer.play();
@@ -633,25 +619,6 @@ export default function App() {
     }
 
     const idx = queue.findIndex((t) => t.videoId === currentTrack.videoId);
-
-    // Endless Autoplay Radio: top up queue when near the end
-    if (autoplay && idx >= queue.length - 2) {
-      const seedTrack = queue[queue.length - 1] || currentTrack;
-      const seedId = seedTrack?.videoId || currentTrack.videoId;
-      const seedQ = encodeURIComponent(`${seedTrack?.title || ''} ${seedTrack?.artist || ''}`.trim());
-      fetch(`/api/upnext/${encodeURIComponent(seedId)}?q=${seedQ}`)
-        .then((r) => r.json())
-        .then((data) => {
-          if (Array.isArray(data.items) && data.items.length > 0) {
-            setQueue((prev) => {
-              const existing = new Set(prev.map((p) => p.videoId));
-              const additions = data.items.filter((i) => !existing.has(i.videoId));
-              return [...prev, ...additions].slice(0, 50);
-            });
-          }
-        })
-        .catch(() => {});
-    }
 
     if (shuffle && queue.length > 1) {
       let randIdx = Math.floor(Math.random() * queue.length);
@@ -667,7 +634,7 @@ export default function App() {
     } else {
       setIsPlaying(false);
     }
-  }, [autoplay, currentTrack, queue, repeat, shuffle, playTrack, sendCollabAction, ytPlayer]);
+  }, [canControlCollab, currentTime, currentTrack, duration, queue, repeat, shuffle, playTrack, sendCollabAction, ytPlayer]);
 
   playNextRef.current = playNext;
 
@@ -787,68 +754,98 @@ export default function App() {
   const addToQueue = useCallback(
     (track) => {
       if (!track?.videoId) return;
-      setQueue((prev) => {
-        if (prev.some((t) => t.videoId === track.videoId)) {
-          showToast('Already in queue');
-          return prev;
-        }
-        showToast(`Added "${track.title}" to queue`);
-        return [...prev, track];
-      });
+      const added = queueAdd(track);
+      if (!added) {
+        showToast('Already in queue');
+        return;
+      }
+      showToast(`Added "${track.title}" to queue`);
       sendCollabAction({ type: 'queue_add', track });
     },
-    [sendCollabAction, showToast]
+    [queueAdd, sendCollabAction, showToast]
   );
 
   const playNextInQueue = useCallback(
     (track) => {
       if (!track?.videoId) return;
-      setQueue((prev) => {
-        const filtered = prev.filter((t) => t.videoId !== track.videoId);
-        const curIdx = currentTrack
-          ? filtered.findIndex((t) => t.videoId === currentTrack.videoId)
-          : -1;
-        filtered.splice(curIdx + 1, 0, track);
-        return filtered;
-      });
+      queuePlayNext(track, currentTrack?.videoId);
       showToast(`"${track.title}" will play next`);
       sendCollabAction({ type: 'queue_next', track });
     },
-    [currentTrack, sendCollabAction, showToast]
+    [currentTrack?.videoId, queuePlayNext, sendCollabAction, showToast]
   );
 
   const moveQueueItem = useCallback(
     (fromIdx, toIdx) => {
-      setQueue((prev) => {
-        if (toIdx < 0 || toIdx >= prev.length) return prev;
-        const copy = [...prev];
+      if (!canControlCollab) {
+        showToast('Only host or authorized devices can reorder queue');
+        return;
+      }
+      queueMoveItem(fromIdx, toIdx);
+      const copy = [...queue];
+      if (toIdx >= 0 && toIdx < copy.length) {
         const [moved] = copy.splice(fromIdx, 1);
         copy.splice(toIdx, 0, moved);
         sendCollabAction({ type: 'queue_set', queue: copy });
-        return copy;
-      });
+      }
     },
-    [sendCollabAction]
+    [canControlCollab, queue, queueMoveItem, sendCollabAction, showToast]
   );
 
   const removeQueueItem = useCallback(
     (idx) => {
-      setQueue((prev) => {
-        const copy = [...prev];
-        copy.splice(idx, 1);
-        return copy;
-      });
+      if (!canControlCollab) {
+        showToast('Only host or authorized devices can edit queue');
+        return;
+      }
+      queueRemoveItem(idx);
       sendCollabAction({ type: 'queue_remove', index: idx });
     },
-    [sendCollabAction]
+    [canControlCollab, queueRemoveItem, sendCollabAction, showToast]
   );
 
   const clearQueue = useCallback(() => {
-    const next = currentTrack ? [currentTrack] : [];
-    setQueue(next);
-    sendCollabAction({ type: 'queue_set', queue: next });
+    if (!canControlCollab) {
+      showToast('Only host or authorized devices can clear queue');
+      return;
+    }
+    clearUpcoming(currentTrack);
+    sendCollabAction({ type: 'queue_set', queue: currentTrack ? [currentTrack] : [] });
     showToast('Cleared upcoming queue');
-  }, [currentTrack, sendCollabAction, showToast]);
+  }, [canControlCollab, clearUpcoming, currentTrack, sendCollabAction, showToast]);
+
+  const handleDislikeTrack = useCallback(
+    (track) => {
+      if (!track?.videoId) return;
+      const disliked = listeningHistoryService.toggleDislike(track);
+      if (disliked) {
+        queueRemoveById(track.videoId);
+        showToast(`Disliked "${track.title}" — excluded from recommendations`);
+        if (currentTrack?.videoId === track.videoId) {
+          playNextRef.current?.();
+        }
+      } else {
+        showToast('Removed dislike');
+      }
+    },
+    [currentTrack?.videoId, queueRemoveById, showToast]
+  );
+
+  const handleExcludeArtist = useCallback(
+    (artist) => {
+      if (!artist) return;
+      listeningHistoryService.excludeArtist(artist);
+      showToast(`Excluded "${artist}" from recommendations`);
+      refreshRecommendations();
+    },
+    [refreshRecommendations, showToast]
+  );
+
+  const handleClearHistory = useCallback(() => {
+    listeningHistoryService.clearHistory();
+    setRecentTracks([]);
+    showToast('Cleared listening history');
+  }, [showToast]);
 
   const startRadio = useCallback(
     async (track) => {
@@ -1458,16 +1455,26 @@ export default function App() {
                 <>
                   <div className="section-header">
                     <h2>Your Library</h2>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => {
-                        const name = window.prompt('New playlist name:');
-                        if (name?.trim()) createPlaylist(name.trim());
-                      }}
-                    >
-                      <Plus size={16} /> New Playlist
-                    </button>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={handleClearHistory}
+                        title="Clear listening history & personalization"
+                      >
+                        <Trash2 size={15} /> Clear History
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => {
+                          const name = window.prompt('New playlist name:');
+                          if (name?.trim()) createPlaylist(name.trim());
+                        }}
+                      >
+                        <Plus size={16} /> New Playlist
+                      </button>
+                    </div>
                   </div>
 
                   <div className="library-grid">
@@ -1599,11 +1606,23 @@ export default function App() {
                     >
                       <Radio size={13} /> Autoplay {autoplay ? 'On' : 'Off'}
                     </button>
-                    {queue.length > 1 && (
-                      <button type="button" className="queue-chip" onClick={clearQueue}>
-                        Clear
-                      </button>
-                    )}
+                    <div className="row-actions">
+                      {queue.length > 2 && (
+                        <button
+                          type="button"
+                          className="queue-chip"
+                          onClick={() => shuffleUpcoming(currentTrack?.videoId)}
+                          title="Shuffle upcoming queue"
+                        >
+                          <Shuffle size={12} /> Shuffle
+                        </button>
+                      )}
+                      {queue.length > 1 && (
+                        <button type="button" className="queue-chip" onClick={clearQueue}>
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {queue.map((track, idx) => (
                     <TrackRow
@@ -1613,10 +1632,29 @@ export default function App() {
                       isActive={currentTrack?.videoId === track.videoId}
                       isPlaying={isPlaying}
                       isLiked={likedIds.has(track.videoId)}
+                      badge={
+                        track._queueSource === 'playNext'
+                          ? 'Next'
+                          : track._queueSource === 'recommended'
+                            ? 'Auto'
+                            : null
+                      }
+                      draggable
+                      onDragStart={() => {
+                        dragIdxRef.current = idx;
+                      }}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={() => {
+                        if (dragIdxRef.current !== null && dragIdxRef.current !== idx) {
+                          moveQueueItem(dragIdxRef.current, idx);
+                        }
+                        dragIdxRef.current = null;
+                      }}
                       onPlay={(t) => playTrack(t, queue)}
                       onToggleLike={toggleLike}
                       onMoveUp={idx > 0 ? () => moveQueueItem(idx, idx - 1) : undefined}
                       onMoveDown={idx < queue.length - 1 ? () => moveQueueItem(idx, idx + 1) : undefined}
+                      onDislike={handleDislikeTrack}
                       onRemove={() => removeQueueItem(idx)}
                       onOpenPlaylistModal={setPlaylistModalTrack}
                     />
@@ -1636,8 +1674,16 @@ export default function App() {
                 <>
                   <div className="queue-toolbar">
                     <span className="muted-text" style={{ fontSize: '0.78rem' }}>
-                      Based on your listening
+                      Ranked for you
                     </span>
+                    <button
+                      type="button"
+                      className="queue-chip"
+                      onClick={refreshRecommendations}
+                      title="Refresh recommendations"
+                    >
+                      <RefreshCw size={12} /> Refresh
+                    </button>
                   </div>
                   {sideRecs.map((track, idx) => (
                     <TrackRow
@@ -1647,10 +1693,13 @@ export default function App() {
                       isActive={currentTrack?.videoId === track.videoId}
                       isPlaying={isPlaying}
                       isLiked={likedIds.has(track.videoId)}
-                      onPlay={(t) => playTrack(t, sideRecs)}
+                      badge={track.recommendationReason || null}
+                      onPlay={(t) => playTrack(t)}
                       onToggleLike={toggleLike}
                       onPlayNext={playNextInQueue}
                       onAddToQueue={addToQueue}
+                      onDislike={handleDislikeTrack}
+                      onExcludeArtist={handleExcludeArtist}
                       onOpenPlaylistModal={setPlaylistModalTrack}
                     />
                   ))}
