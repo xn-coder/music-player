@@ -84,53 +84,6 @@ flowchart TD
 
 ## 🛠️ Installation & Setup
 
-### Dependencies Installation
-```bash
-npm install
-```
+### Dependencies Ins
 
-### Environment Variables
-No `.env` file required. The app uses:
-- **localStorage** for client-side persistence (liked tracks, playlists, preferences)
-- **Default ports**: Vite dev server on port 5173, Express server on port 3001
-- **API proxy**: Vite config proxies `/api` and `/ws` to `http://localhost:3001`
-
-### Available npm Scripts
-
-| Script | Description |
-|--------|-------------|
-| `npm run dev` | Starts both Vite dev server and Node.js server concurrently |
-| `npm run server` | Starts only the Express server (`node server/index.js`) |
-| `npm run client` | Starts only the Vite dev server |
-| `npm run build` | Produces production build (`vite build`) |
-| `npm start` | Starts the Express server (production mode) |
-
-### Development Workflow
-1. `npm install` - install dependencies
-2. `npm run dev` - starts both frontend (Vite) and backend (Express) servers
-3. App accessible at `http://localhost:5173` (Vite proxies API/WebSocket to port 3001)
-
-## 📦 Build & Production
-
-- `npm run build` - creates production build in `dist/`
-- `vercel.json` configures Vercel deployment with:
-  - Build command: `npm run build`
-  - Output directory: `dist`
-  - Rewrites: `/api/*` routes to `server/index.js`, all other routes to `index.html`
-
-## 📸 Repository Images
-
-![Preview](src/img/xncoder-header.png)
-
-![Preview](src/img/xncoder-header.webp)
-
-![Logo](src/img/xncoder-favicon.png)
-
-## 🔗 Links
-
-- **GitHub Repository**: https://github.com/xn-coder/music-player
-- **Live Demo**: (Vercel deployment pending)
-- **Report Bug**: https://github.com/xn-coder/music-player/issues
-- **Feature Request**: https://github.com/xn-coder/music-player/issues
-
-<!-- readme-builder:fingerprint=3eb663aca690887f -->
+<!-- readme-builder:fingerprint=bbfc9399274a9440 -->
